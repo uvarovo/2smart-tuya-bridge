@@ -339,20 +339,48 @@ async function connectDevice() {
     }
 }
 
+// --- State debouncer ---
+// Tuya local TCP often hiccups for a few seconds (esp. on v3.5 devices).
+// Don't immediately mark device as lost/alert on every transient drop —
+// only escalate state if it stays bad for STATE_GRACE_MS (default 5 min).
+// Sensor values keep their last-known retained value, so UI stays useful.
+const STATE_GRACE_MS = parseInt(process.env.STATE_GRACE_MS || '300000', 10);
+let stateGraceTimer = null;
+let currentBridgeState = 'init';
+
+function publishBridgeState(state) {
+    if (currentBridgeState === state) return;
+    currentBridgeState = state;
+    if (mqttConnected) mqttPublish(`${BASE}/$state`, state);
+}
+
+function scheduleBadState(state) {
+    if (stateGraceTimer) return;
+    stateGraceTimer = setTimeout(() => {
+        stateGraceTimer = null;
+        if (!device.isConnected) publishBridgeState(state);
+    }, STATE_GRACE_MS);
+}
+
+function clearBadStateTimer() {
+    if (stateGraceTimer) { clearTimeout(stateGraceTimer); stateGraceTimer = null; }
+}
+
 device.on('connected', () => {
     console.log('Tuya device connected:', TUYA_LOCAL_IP);
+    clearBadStateTimer();
     if (mqttConnected) {
-        mqttPublish(`${BASE}/$state`, 'ready');
+        publishBridgeState('ready');
         mqttPublish(`${BASE}/device/$state`, 'ready');
     }
 });
 
 device.on('disconnected', () => {
     console.log('Tuya device disconnected');
-    if (mqttConnected) {
-        mqttPublish(`${BASE}/$state`, 'lost');
-        mqttPublish(`${BASE}/device/$state`, 'lost');
-    }
+    scheduleBadState('lost');
+    // Intentionally do NOT republish device/$state = lost — the inner sensor
+    // entity keeps its last retained value so UI keeps showing data while
+    // the bridge tries to reconnect.
 });
 
 device.on('data', (updates) => {
@@ -363,9 +391,7 @@ device.on('data', (updates) => {
 
 device.on('error', (err) => {
     console.error('Tuya device error:', err.message);
-    if (mqttConnected) {
-        mqttPublish(`${BASE}/$state`, 'alert');
-    }
+    scheduleBadState('alert');
 });
 
 // --- Polling ---
